@@ -67,7 +67,7 @@ def evaluate(args):
             gt_bbox=gt['gt_bbox']
             pred_x,pred_y=pred['pred_coord'][:2]
             score_dict[category+"_"+"full"] += 1
-            if ((gt_bbox[0]-pred_x)/gt['image_size'][0])**2+((gt_bbox[1]-pred_y)/gt['image_size'][1])**2<0.14**2:
+            if (gt_bbox[0]-pred_x)**2 + (gt_bbox[1]-pred_y)**2 < 0.14**2:
                 score_dict[category] += 1
         if gt['gt_action'] in ['open_app','type','scroll','select']:
             category=gt['group']+'-'+gt['gt_action']+'-'+'text'

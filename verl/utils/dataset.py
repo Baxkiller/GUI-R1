@@ -30,6 +30,28 @@ from ..models.transformers.qwen2_vl import get_rope_index
 from . import torch_functional as VF
 import json
 
+
+def _clamp_unit(value: float) -> float:
+    if value <= -1:
+        return -1.0
+    return max(0.0, min(1.0, float(value)))
+
+
+def normalize_bbox(bbox: List[float], width: int, height: int) -> List[float]:
+    if bbox is None:
+        return bbox
+    normalized = []
+    for idx, value in enumerate(bbox):
+        if value is None or value <= -10:
+            normalized.append(-1.0)
+            continue
+        denom = width if idx % 2 == 0 else height
+        if abs(value) <= 1:
+            normalized.append(_clamp_unit(value))
+        else:
+            normalized.append(_clamp_unit(value / denom if denom else value))
+    return normalized
+
 def collate_fn(features: List[Dict[str, Any]]) -> Dict[str, Any]:
     tensors = defaultdict(list)
     non_tensors = defaultdict(list)
@@ -131,36 +153,34 @@ class RLHFDataset(Dataset):
         if task_type=='high':
             prompt_str=  (
                 f"You are GUI-R1, a reasoning GUI Agent Assistant. In this UI screenshot <image>, I want you to continue executing the command '{text}', with the action history being '{history}'.\n"
-                "Please provide the action to perform (enumerate from ['complete', 'close/delete', 'press_home', 'click', 'press_back', 'type', 'select', 'scroll', 'enter']), the point where the cursor is moved to (integer) if a click is performed, and any input text required to complete the action.\n"
+                "Please provide the action to perform (enumerate from ['complete', 'close/delete', 'press_home', 'click', 'press_back', 'type', 'select', 'scroll', 'enter']), the point expressed as normalized coordinates within [0, 1]x[0, 1] (with (0,0) at the top-left and (1,1) at the bottom-right), and any input text required to complete the action.\n"
                 "Output the thinking process in <think> </think> tags, and the final answer in <answer> </answer> tags as follows:\n"
                 "<think> ... </think> <answer>[{'action': enum['complete', 'close/delete', 'press_home', 'click', 'press_back', 'type', 'select', 'scroll', 'enter'], 'point': [x, y], 'input_text': 'no input text [default]'}]</answer>\n"
-                "Note:\n specific input text (no default) is necessary for actions enum['type', 'select', 'scroll'] \n Example:\n"
-                "[{'action': enum['complete', 'close/delete', 'press_home', 'press_back', 'enter'], 'point': [-100, -100], 'input_text': 'no input text'}]\n"
-                "[{'action': enum['click'], 'point': [123, 300], 'input_text': 'no input text'}]\n"
-                "[{'action': enum['type', 'select'], 'point': [-100, -100], 'input_text': 'shanghai shopping mall'}]\n"
-                "[{'action': enum['scroll'], 'point': [-100, -100], 'input_text': enum['up', 'left', 'right', 'down']}]"
+                "Note:\n- Coordinates must be normalized. If an action does not require pointing, set 'point' to [-1, -1].\n- Specific input text (no default) is necessary for actions enum['type', 'select', 'scroll'].\nExample:\n"
+                "[{'action': enum['complete', 'close/delete', 'press_home', 'press_back', 'enter'], 'point': [-1, -1], 'input_text': 'no input text'}]\n"
+                "[{'action': enum['click'], 'point': [0.35, 0.62], 'input_text': 'no input text'}]\n"
+                "[{'action': enum['type', 'select'], 'point': [-1, -1], 'input_text': 'shanghai shopping mall'}]\n"
+                "[{'action': enum['scroll'], 'point': [-1, -1], 'input_text': enum['up', 'left', 'right', 'down']}]"
             )
         else:
             prompt_str=(
                 f"You are GUI-R1, a reasoning GUI Agent Assistant. In this UI screenshot <image>, I want you to continue executing the command '{text}', with the action history being '{history}'.\n"
-                "Please provide the action to perform (enumerate from ['click']), the point where the cursor is moved to (integer) if a click is performed, and any input text required to complete the action.\n"
+                "Please provide the action to perform (enumerate from ['click']), the point expressed as normalized coordinates within [0, 1]x[0, 1] (with (0,0) at the top-left and (1,1) at the bottom-right), and any input text required to complete the action.\n"
                 "Output the thinking process in <think> </think> tags, and the final answer in <answer> </answer> tags as follows:\n"
                 "<think> ... </think> <answer>[{'action': enum[ 'click'], 'point': [x, y], 'input_text': 'no input text'}]</answer>\n"
                 "Example:\n"
-                "[{'action': enum['click'], 'point': [123, 300], 'input_text': 'no input text'}]\n"
+                "[{'action': enum['click'], 'point': [0.45, 0.27], 'input_text': 'no input text'}]\n"
             )
         messages = [{"role": "user", "content": prompt_str}]
         images=[process_image(image, self.max_pixels, self.min_pixels) for image in images]
+      
+        width, height = images[0].size
+        row_dict["image_size"] = [width, height]
+        gt_bbox = row_dict['gt_bbox']
+        if isinstance(gt_bbox, list):
+            row_dict['gt_bbox'] = normalize_bbox(gt_bbox, width, height)
 
-        scalex,scaley=images[0].size
-        gt_bbox=row_dict['gt_bbox']
-        gt_bbox[0]*=scalex
-        gt_bbox[1]*=scaley
-        if len(gt_bbox)>2:
-            gt_bbox[2]*=scalex
-            gt_bbox[3]*=scaley
-
-        gt={'action': row_dict['gt_action'],'gt_bbox': gt_bbox,'input_text': row_dict['gt_input_text']}
+        gt={'action': row_dict['gt_action'],'gt_bbox': row_dict['gt_bbox'],'input_text': row_dict['gt_input_text']}
         # if self.system_prompt:
         #     messages.insert(0, {"role": "system", "content": self.system_prompt})
 
