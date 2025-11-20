@@ -84,11 +84,12 @@ class vLLMRollout(BaseRollout):
             disable_mm_preprocessor_cache=True,
             disable_log_stats=config.disable_log_stats,
             enable_chunked_prefill=config.enable_chunked_prefill,
+            seed=0,
             **vllm_init_kwargs,
         )
 
         # Offload vllm model to reduce peak memory usage
-        self.inference_engine.sleep(level=1)
+        self.inference_engine.sleep(level=2)
 
         sampling_kwargs = {"max_tokens": config.response_length, "detokenize": False}
         default_sampling_params = SamplingParams()

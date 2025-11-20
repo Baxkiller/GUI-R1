@@ -32,7 +32,7 @@ SAMPLING_PARAMS = SamplingParams(
 DATA_PATH = ""
 
 # 微批大小
-MICRO_BATCH = 6
+MICRO_BATCH = 4
 
 def extract_coord(content):
     # Try to find the bbox within <answer> tags, if can not find, return [0, 0, 0, 0]
@@ -162,6 +162,9 @@ class Worker:
         self.llm = LLM(
             model=model_path,
             limit_mm_per_prompt={"image": 1, "video": 1},
+            gpu_memory_utilization=0.4,
+            max_num_batched_tokens = 4096,
+            enforce_eager=True,
         )
         self.sampling_params = sampling_params
 

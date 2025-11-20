@@ -32,7 +32,7 @@ SAMPLING_PARAMS = SamplingParams(
 DATA_PATH = ""
 
 # 微批大小
-MICRO_BATCH = 24
+MICRO_BATCH = 8
 
 def extract_action(content):
     answer_tag_pattern = r'<answer>(.*?)</answer>'
@@ -186,6 +186,9 @@ class Worker:
         self.llm = LLM(
             model=model_path,
             limit_mm_per_prompt={"image": 1, "video": 1},
+            gpu_memory_utilization=0.4,
+            max_num_batched_tokens = 4096,
+            enforce_eager=True,
         )
         self.sampling_params = sampling_params
 
@@ -228,7 +231,8 @@ class Worker:
                 original_sample["scale"]=[]
                 original_sample["image"]=''
                 results.append(original_sample)
-
+            # 清理显存
+            torch.cuda.empty_cache()
         return results
 
 
@@ -262,7 +266,7 @@ def main(args):
     futures = []
     for i, chunk in enumerate(data_chunks):
         dataset = MultiModalDataset(chunk, processor)
-        dataloader = DataLoader(dataset, batch_size=MICRO_BATCH, shuffle=False, num_workers=4, collate_fn=custom_collate_fn)
+        dataloader = DataLoader(dataset, batch_size=MICRO_BATCH, shuffle=False, num_workers=2, collate_fn=custom_collate_fn)
         futures.append(workers[i].process_data.remote(dataloader))
 
     # 收集所有结果
@@ -280,6 +284,6 @@ if __name__ == "__main__":
     parser.add_argument('--model_path', type=str, default='<model_path>')
     parser.add_argument('--data_path', type=str, default="<data_path>")
     parser.add_argument('--output_path', type=str, default='./outputs')
-    parser.add_argument('--num_actor', type=int, default=8)
+    parser.add_argument('--num_actor', type=int, default=1)
     args = parser.parse_args()
     main(args)
