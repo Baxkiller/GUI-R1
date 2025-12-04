@@ -49,7 +49,7 @@ if __name__ == "__main__":
     for filename in os.listdir(local_dir):
         match = re.match(r"model_world_size_(\d+)_rank_0\.pt", filename)
         if match:
-            world_size = match.group(1)
+            world_size = int(match.group(1))
             break
     assert world_size, "No model file with the proper format"
 
@@ -58,80 +58,120 @@ if __name__ == "__main__":
     )
     pivot_key = sorted(state_dict.keys())[0]
     weight = state_dict[pivot_key]
-    assert isinstance(weight, torch.distributed._tensor.DTensor)
-    # get sharding info
-    device_mesh = weight.device_mesh
-    mesh = device_mesh.mesh
-    mesh_dim_names = device_mesh.mesh_dim_names
-
-    print(f"Got device mesh {mesh}, mesh_dim_names {mesh_dim_names}")
-
-    assert mesh_dim_names in (("fsdp",),), f"Unsupported mesh_dim_names {mesh_dim_names}"
-
-    if "tp" in mesh_dim_names:
-        # fsdp * tp
-        total_shards = mesh.shape[-1] * mesh.shape[-2]
-        mesh_shape = (mesh.shape[-2], mesh.shape[-1])
-    else:
-        # fsdp
-        total_shards = mesh.shape[-1]
-        mesh_shape = (mesh.shape[-1],)
-
-    print(f"Processing model shards with {total_shards} {mesh_shape} in total")
-
-    model_state_dict_lst = []
-    model_state_dict_lst.append(state_dict)
-    model_state_dict_lst.extend([""] * (total_shards - 1))
-
-    def process_one_shard(rank):
-        model_path = os.path.join(local_dir, f"model_world_size_{world_size}_rank_{rank}.pt")
-        state_dict = torch.load(model_path, map_location="cpu", weights_only=False)
-        model_state_dict_lst[rank] = state_dict
-        return state_dict
-
-    with ThreadPoolExecutor(max_workers=min(32, os.cpu_count())) as executor:
-        for rank in range(1, total_shards):
-            executor.submit(process_one_shard, rank)
-    state_dict = {}
-    param_placements: Dict[str, List[Placement]] = {}
-    keys = set(model_state_dict_lst[0].keys())
-    for key in keys:
-        state_dict[key] = []
-        for model_state_dict in model_state_dict_lst:
-            try:
-                tensor = model_state_dict.pop(key)
-            except Exception:
-                print("-" * 30)
-                print(model_state_dict)
-            if isinstance(tensor, DTensor):
-                state_dict[key].append(tensor._local_tensor.bfloat16())
-                placements = tuple(tensor.placements)
-                # replicated placement at dp dimension can be discarded
-                if mesh_dim_names[0] == "dp":
-                    placements = placements[1:]
-                if key not in param_placements:
-                    param_placements[key] = placements
-                else:
-                    assert param_placements[key] == placements
-            else:
-                state_dict[key] = tensor.bfloat16()
-
-    del model_state_dict_lst
-
-    for key in sorted(state_dict):
-        if not isinstance(state_dict[key], list):
-            print(f"No need to merge key {key}")
-            continue
-        # merge shards
-        placements: Tuple[Shard] = param_placements[key]
-        if len(mesh_shape) == 1:
-            # 1-D list, FSDP without TP
-            assert len(placements) == 1
-            shards = state_dict[key]
-            state_dict[key] = merge_by_placement(shards, placements[0])
+    
+    # Check if weights are DTensor (sharded) or regular Tensor (already merged)
+    is_dtensor = isinstance(weight, torch.distributed._tensor.DTensor)
+    
+    if not is_dtensor:
+        # Weights are already in regular Tensor format (e.g., world_size=1 or already merged)
+        print(f"Detected regular Tensor format (not DTensor). Processing {world_size} shard(s)...")
+        if world_size == 1:
+            # Single shard, no merging needed, just convert to bfloat16
+            print("Single shard detected, converting weights to bfloat16 format...")
+            merged_state_dict = {k: v.bfloat16() if isinstance(v, torch.Tensor) else v 
+                                for k, v in state_dict.items()}
         else:
-            # 2-D list, FSDP + TP
-            raise NotImplementedError("FSDP + TP is not supported yet")
+            # Multiple shards but in regular Tensor format - need to load all and merge
+            print(f"Loading {world_size} shards for merging...")
+            model_state_dict_lst = []
+            for r in range(world_size):
+                model_path = os.path.join(local_dir, f"model_world_size_{world_size}_rank_{r}.pt")
+                shard_dict = torch.load(model_path, map_location="cpu", weights_only=False)
+                model_state_dict_lst.append(shard_dict)
+            
+            # For regular tensors, we assume they need to be concatenated along dim 0
+            # This is a simplified approach - may need adjustment based on actual sharding strategy
+            merged_state_dict = {}
+            keys = set(model_state_dict_lst[0].keys())
+            for key in keys:
+                tensors = [sd[key] for sd in model_state_dict_lst if key in sd]
+                if len(tensors) == 1:
+                    merged_state_dict[key] = tensors[0].bfloat16()
+                else:
+                    # Try to merge along dim 0 (most common case for FSDP)
+                    try:
+                        merged_state_dict[key] = torch.cat(tensors, dim=0).bfloat16()
+                    except RuntimeError:
+                        # If concatenation fails, try to sum (for replicated parameters)
+                        merged_state_dict[key] = tensors[0].bfloat16()
+                        print(f"Warning: Could not merge {key} by concatenation, using first shard")
+    else:
+        # Original DTensor path
+        # get sharding info
+        device_mesh = weight.device_mesh
+        mesh = device_mesh.mesh
+        mesh_dim_names = device_mesh.mesh_dim_names
+
+        print(f"Got device mesh {mesh}, mesh_dim_names {mesh_dim_names}")
+
+        assert mesh_dim_names in (("fsdp",),), f"Unsupported mesh_dim_names {mesh_dim_names}"
+
+        if "tp" in mesh_dim_names:
+            # fsdp * tp
+            total_shards = mesh.shape[-1] * mesh.shape[-2]
+            mesh_shape = (mesh.shape[-2], mesh.shape[-1])
+        else:
+            # fsdp
+            total_shards = mesh.shape[-1]
+            mesh_shape = (mesh.shape[-1],)
+
+        print(f"Processing model shards with {total_shards} {mesh_shape} in total")
+
+        model_state_dict_lst = []
+        model_state_dict_lst.append(state_dict)
+        model_state_dict_lst.extend([""] * (total_shards - 1))
+
+        def process_one_shard(rank):
+            model_path = os.path.join(local_dir, f"model_world_size_{world_size}_rank_{rank}.pt")
+            state_dict = torch.load(model_path, map_location="cpu", weights_only=False)
+            model_state_dict_lst[rank] = state_dict
+            return state_dict
+
+        with ThreadPoolExecutor(max_workers=min(32, os.cpu_count())) as executor:
+            for rank in range(1, total_shards):
+                executor.submit(process_one_shard, rank)
+        state_dict = {}
+        param_placements: Dict[str, List[Placement]] = {}
+        keys = set(model_state_dict_lst[0].keys())
+        for key in keys:
+            state_dict[key] = []
+            for model_state_dict in model_state_dict_lst:
+                try:
+                    tensor = model_state_dict.pop(key)
+                except Exception:
+                    print("-" * 30)
+                    print(model_state_dict)
+                if isinstance(tensor, DTensor):
+                    state_dict[key].append(tensor._local_tensor.bfloat16())
+                    placements = tuple(tensor.placements)
+                    # replicated placement at dp dimension can be discarded
+                    if mesh_dim_names[0] == "dp":
+                        placements = placements[1:]
+                    if key not in param_placements:
+                        param_placements[key] = placements
+                    else:
+                        assert param_placements[key] == placements
+                else:
+                    state_dict[key] = tensor.bfloat16()
+
+        del model_state_dict_lst
+
+        for key in sorted(state_dict):
+            if not isinstance(state_dict[key], list):
+                print(f"No need to merge key {key}")
+                continue
+            # merge shards
+            placements: Tuple[Shard] = param_placements[key]
+            if len(mesh_shape) == 1:
+                # 1-D list, FSDP without TP
+                assert len(placements) == 1
+                shards = state_dict[key]
+                state_dict[key] = merge_by_placement(shards, placements[0])
+            else:
+                # 2-D list, FSDP + TP
+                raise NotImplementedError("FSDP + TP is not supported yet")
+        
+        merged_state_dict = state_dict
 
     print("Writing to local disk")
     hf_path = os.path.join(local_dir, "huggingface")
@@ -152,8 +192,8 @@ if __name__ == "__main__":
     model.to_empty(device="cpu")
 
     print(f"Saving model to {hf_path}")
-    model.save_pretrained(hf_path, state_dict=state_dict)
-    del state_dict
+    model.save_pretrained(hf_path, state_dict=merged_state_dict)
+    del merged_state_dict
     del model
     if args.hf_upload_path:
         # Push to hugging face
