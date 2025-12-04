@@ -185,9 +185,12 @@ class Worker:
     def __init__(self, model_path, sampling_params):
         self.llm = LLM(
             model=model_path,
-            limit_mm_per_prompt={"image": 1, "video": 1},
+            # limit_mm_per_prompt={"image": 1, "video": 1},
             gpu_memory_utilization=0.4,
             max_num_batched_tokens = 4096,
+            # Qwen3-VL-4B 默认 max seq len 为 262144，这里收紧到 65536，
+            # 避免 KV cache 需求超过当前 14 GiB 可用显存。
+            max_model_len=65536,
             enforce_eager=True,
         )
         self.sampling_params = sampling_params

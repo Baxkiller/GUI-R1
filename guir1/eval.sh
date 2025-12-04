@@ -1,5 +1,5 @@
 
-MODEL_NAME=GUI-R1-3B
+MODEL_NAME=Qwen2.5-VL-3B
 DATA_DIR=./outputs/${MODEL_NAME}
 
 
