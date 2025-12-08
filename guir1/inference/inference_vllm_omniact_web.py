@@ -183,9 +183,10 @@ class Worker:
     def __init__(self, model_path, sampling_params):
         self.llm = LLM(
             model=model_path,
-            limit_mm_per_prompt={"image": 1, "video": 1},
+            # limit_mm_per_prompt={"image": 1, "video": 1},
             gpu_memory_utilization=0.4,
             max_num_batched_tokens = 4096,
+            max_model_len=65536,
             enforce_eager=True,
         )
         self.sampling_params = sampling_params
